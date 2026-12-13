@@ -15,6 +15,7 @@ from unittest import mock
 
 import pytest
 
+import weedb
 import weewx
 import weewx.restx
 
@@ -340,3 +341,74 @@ class TestWunderground:
 
         assert service.archive_thread.server_url == custom_url
         assert service.loop_thread.server_url == custom_url
+
+
+class TestWetterwolke:
+    """Test WetterwolkeThread rain augmentation and error handling."""
+
+    @staticmethod
+    def make_thread(max_tries=3):
+        return weewx.restx.WetterwolkeThread(
+            queue.Queue(),
+            manager_dict=None,
+            station='tegelweg8',
+            password='secret',
+            server_url='https://tegelwetter.appspot.com/weatherstation/interval',
+            essentials={},
+            max_tries=max_tries,
+            retry_wait=0,
+        )
+
+    def test_get_record_queries_db_when_dayrain_is_none(self):
+        thread = self.make_thread()
+        record = get_record()
+        record['dayRain'] = None
+
+        dbmanager = mock.Mock()
+        dbmanager.table_name = 'archive'
+        dbmanager.getSql.side_effect = [
+            (0.03, weewx.US, weewx.US),  # hourRain
+            (0.10, weewx.US, weewx.US),  # rain24
+            (0.08, weewx.US, weewx.US),  # dayRain
+        ]
+
+        full_record = thread.get_record(record, dbmanager)
+        assert full_record['hourRain'] == 0.03
+        assert full_record['dayRain'] == 0.08
+        assert 'dailyrain=' in thread.format_url(full_record)
+
+    def test_get_record_preserves_zero_dayrain(self):
+        thread = self.make_thread()
+        record = get_record()
+        record['dayRain'] = 0.0
+
+        dbmanager = mock.Mock()
+        dbmanager.table_name = 'archive'
+        dbmanager.getSql.side_effect = [
+            (0.0, weewx.US, weewx.US),   # hourRain
+            (0.0, weewx.US, weewx.US),   # rain24
+        ]
+
+        full_record = thread.get_record(record, dbmanager)
+        assert full_record['dayRain'] == 0.0
+        assert dbmanager.getSql.call_count == 2
+
+    def test_get_record_isolates_rain24_error_and_retries_locked_db(self):
+        thread = self.make_thread()
+        record = get_record()
+
+        dbmanager = mock.Mock()
+        dbmanager.table_name = 'archive'
+        dbmanager.getSql.side_effect = [
+            (0.03, weewx.US, weewx.US),               # hourRain succeeds
+            weedb.OperationalError('rain24 failed'),  # rain24 fails
+            weedb.DatabaseLockedError('locked'),      # dayRain attempt 1 locked
+            (0.08, weewx.US, weewx.US),               # dayRain attempt 2 succeeds
+        ]
+
+        with mock.patch.object(thread, 'sleep_and_check_shutdown') as mock_sleep:
+            full_record = thread.get_record(record, dbmanager)
+
+        assert full_record['hourRain'] == 0.03
+        assert full_record['dayRain'] == 0.08
+        mock_sleep.assert_called_once_with(1.0)

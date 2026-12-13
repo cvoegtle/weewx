@@ -294,63 +294,54 @@ class RESTThread(threading.Thread):
 
         # If the type 'rain' does not appear in the archive schema,
         # or the database is locked, an exception will be raised. Be prepared
-        # to catch it.
-        try:
-            if 'hourRain' not in _datadict:
-                # CWOP says rain should be "rain that fell in the past hour".
-                # WU says it should be "the accumulated rainfall in the past
-                # 60 min". Presumably, this is exclusive of the archive record
-                # 60 minutes before, so the SQL statement is exclusive on the
-                # left, inclusive on the right.
-                _result = dbmanager.getSql(
-                    "SELECT SUM(rain), MIN(usUnits), MAX(usUnits) FROM %s "
-                    "WHERE dateTime>? AND dateTime<=?"
-                    % dbmanager.table_name, (_time_ts - 3600.0, _time_ts))
-                if _result is not None and _result[0] is not None:
-                    if not _result[1] == _result[2] == record['usUnits']:
-                        raise ValueError(
-                            "Inconsistent units (%s vs %s vs %s) when querying for hourRain"
-                            % (_result[1], _result[2], record['usUnits']))
-                    _datadict['hourRain'] = _result[0]
-                else:
-                    _datadict['hourRain'] = None
+        # to catch it for each query independently so a failure in one
+        # (e.g. rain24) does not skip subsequent queries (e.g. dayRain).
+        # CWOP/WU: hourRain is exclusive on the left, inclusive on the right.
+        # rain24 is the last 24 hours, exclusive on the left, inclusive on the right.
+        # dayRain: WU considers 00:00 (midnight) as belonging to the current day,
+        # so the SELECT statement is inclusive on both time ends.
+        _rain_queries = (
+            ('hourRain',
+             "SELECT SUM(rain), MIN(usUnits), MAX(usUnits) FROM %s "
+             "WHERE dateTime>? AND dateTime<=?" % dbmanager.table_name,
+             (_time_ts - 3600.0, _time_ts)),
+            ('rain24',
+             "SELECT SUM(rain), MIN(usUnits), MAX(usUnits) FROM %s "
+             "WHERE dateTime>? AND dateTime<=?" % dbmanager.table_name,
+             (_time_ts - 24 * 3600.0, _time_ts)),
+            ('dayRain',
+             "SELECT SUM(rain), MIN(usUnits), MAX(usUnits) FROM %s "
+             "WHERE dateTime>=? AND dateTime<=?" % dbmanager.table_name,
+             (_sod_ts, _time_ts)),
+        )
 
-            if 'rain24' not in _datadict:
-                # Similar issue, except for last 24 hours:
-                _result = dbmanager.getSql(
-                    "SELECT SUM(rain), MIN(usUnits), MAX(usUnits) FROM %s "
-                    "WHERE dateTime>? AND dateTime<=?"
-                    % dbmanager.table_name, (_time_ts - 24 * 3600.0, _time_ts))
-                if _result is not None and _result[0] is not None:
-                    if not _result[1] == _result[2] == record['usUnits']:
-                        raise ValueError(
-                            "Inconsistent units (%s vs %s vs %s) when querying for rain24"
-                            % (_result[1], _result[2], record['usUnits']))
-                    _datadict['rain24'] = _result[0]
-                else:
-                    _datadict['rain24'] = None
-
-            if 'dayRain' not in _datadict:
-                # NB: The WU considers the archive with time stamp 00:00
-                # (midnight) as (wrongly) belonging to the current day
-                # (instead of the previous day). But, it's their site,
-                # so we'll do it their way.  That means the SELECT statement
-                # is inclusive on both time ends:
-                _result = dbmanager.getSql(
-                    "SELECT SUM(rain), MIN(usUnits), MAX(usUnits) FROM %s "
-                    "WHERE dateTime>=? AND dateTime<=?"
-                    % dbmanager.table_name, (_sod_ts, _time_ts))
-                if _result is not None and _result[0] is not None:
-                    if not _result[1] == _result[2] == record['usUnits']:
-                        raise ValueError(
-                            "Inconsistent units (%s vs %s vs %s) when querying for dayRain"
-                            % (_result[1], _result[2], record['usUnits']))
-                    _datadict['dayRain'] = _result[0]
-                else:
-                    _datadict['dayRain'] = None
-
-        except weedb.OperationalError as e:
-            log.debug("%s: Database OperationalError '%s'", self.protocol_name, e)
+        for _obs_type, _sql, _params in _rain_queries:
+            if _datadict.get(_obs_type) is None:
+                _result = None
+                _queried = False
+                for _attempt in range(3):
+                    try:
+                        _result = dbmanager.getSql(_sql, _params)
+                        _queried = True
+                        break
+                    except weedb.DatabaseLockedError as e:
+                        log.debug("%s: Database locked querying %s (attempt %d): '%s'",
+                                  self.protocol_name, _obs_type, _attempt + 1, e)
+                        if _attempt < 2:
+                            self.sleep_and_check_shutdown(1.0)
+                    except weedb.OperationalError as e:
+                        log.debug("%s: Database OperationalError querying %s: '%s'",
+                                  self.protocol_name, _obs_type, e)
+                        break
+                if _queried:
+                    if _result is not None and _result[0] is not None:
+                        if not _result[1] == _result[2] == record['usUnits']:
+                            raise ValueError(
+                                "Inconsistent units (%s vs %s vs %s) when querying for %s"
+                                % (_result[1], _result[2], record['usUnits'], _obs_type))
+                        _datadict[_obs_type] = _result[0]
+                    else:
+                        _datadict[_obs_type] = None
 
         return _datadict
 

@@ -12,9 +12,12 @@ import locale
 import logging
 import os
 import os.path
+import re
 import shutil
 import sys
 import time
+
+import pytest
 
 import parameters
 import weeutil.config
@@ -39,9 +42,69 @@ log = logging.getLogger(__name__)
 os.environ['TZ'] = 'America/Los_Angeles'
 time.tzset()
 
-# Explicitly set LANG to the US locale. Some of the tests require it.
-os.environ['LANG'] = "en_US.UTF-8"
-locale.setlocale(locale.LC_ALL, 'en_US.UTF-8')
+@pytest.fixture(autouse=True)
+def isolate_locale():
+    """Explicitly set LANG and LC_ALL to US locale for template tests, restoring afterwards."""
+    orig_lc = locale.setlocale(locale.LC_ALL)
+    orig_lang = os.environ.get('LANG')
+    try:
+        os.environ['LANG'] = "en_US.UTF-8"
+        try:
+            locale.setlocale(locale.LC_ALL, 'en_US.UTF-8')
+        except locale.Error:
+            pass
+        yield
+    finally:
+        if orig_lang is not None:
+            os.environ['LANG'] = orig_lang
+        else:
+            os.environ.pop('LANG', None)
+        try:
+            locale.setlocale(locale.LC_ALL, orig_lc)
+        except locale.Error:
+            locale.setlocale(locale.LC_ALL, 'C')
+
+# The expected results hold the strings produced by glibc under Linux. The C library on macOS
+# differs. For example, for German it writes "Nov." for "Nov", "Juni" for "Jun", and "Mo." for
+# "Mo". For en_US, it formats %X as a 24-hour time ("00:00:00") instead of glibc's "12:00:00 AM".
+# The fixture `glibc_time_formats` (defined below) supplies glibc's spelling on every platform.
+GERMAN_ABBREVIATED_MONTHS = ('Jan', 'Feb', 'Mär', 'Apr', 'Mai', 'Jun',
+                             'Jul', 'Aug', 'Sep', 'Okt', 'Nov', 'Dez')
+GERMAN_ABBREVIATED_DAYS = ('Mo', 'Di', 'Mi', 'Do', 'Fr', 'Sa', 'So')
+
+# Matches a single strftime directive. Matching "%%" as a unit keeps a literal "%%X" intact.
+DIRECTIVE_RE = re.compile(r'%(.)')
+
+
+@pytest.fixture(autouse=True)
+def glibc_time_formats(monkeypatch):
+    """Make time.strftime() give glibc's results for locale-dependent directives on any platform."""
+    original_strftime = time.strftime
+
+    def patched_strftime(format_string, time_tuple=None):
+        if time_tuple is None:
+            time_tuple = time.localtime()
+        # The report engine changes the locale from report to report, so check on every call.
+        lang = locale.getlocale(locale.LC_TIME)[0]
+        if lang == 'de_DE':
+            replacements = {
+                'b': GERMAN_ABBREVIATED_MONTHS[time_tuple[1] - 1],
+                'a': GERMAN_ABBREVIATED_DAYS[time_tuple[6]],
+            }
+        elif lang == 'en_US':
+            # glibc: %X uses 12-hour clock with AM/PM
+            replacements = {
+                'X': '%I:%M:%S %p',
+            }
+        else:
+            replacements = {}
+
+        if replacements:
+            format_string = DIRECTIVE_RE.sub(
+                lambda m: replacements.get(m.group(1), m.group(0)), format_string)
+        return original_strftime(format_string, time_tuple)
+
+    monkeypatch.setattr(time, 'strftime', patched_strftime)
 
 # These tests also test the examples in the 'example' subdirectory.
 # Patch PYTHONPATH to find them.
